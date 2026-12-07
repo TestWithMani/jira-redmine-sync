@@ -10,6 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 from redmine_client import RedmineError
@@ -18,6 +19,20 @@ logger = logging.getLogger(__name__)
 
 CREATED_EVENTS = {"jira:issue_created", "issue_created"}
 MAX_PARENT_DEPTH = 10
+MONTH_ABBREV = (
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+)
 
 
 class SyncError(Exception):
@@ -104,7 +119,7 @@ class JiraClient:
 
     def get_issue(self, key: str) -> dict[str, Any]:
         query = urllib.parse.urlencode(
-            {"fields": "summary,description,issuetype,project,parent"}
+            {"fields": "summary,description,issuetype,project,parent,created"}
         )
         payload = self._get(f"/rest/api/3/issue/{urllib.parse.quote(key)}?{query}")
         if "key" not in payload:
@@ -255,7 +270,7 @@ class SyncService:
                 continue
             summary["scanned"] += 1
             try:
-                existing = self.redmine.find_by_subject(key)
+                existing = self.redmine.find_by_jira_key(key)
                 if existing:
                     result = _result(
                         action="skipped",
@@ -302,7 +317,7 @@ class SyncService:
             if parent_key == issue.get("key"):
                 raise SyncError(f"{issue.get('key')} lists itself as its parent")
             with self.locks.hold(parent_key):
-                existing_parent = self.redmine.find_by_subject(parent_key)
+                existing_parent = self.redmine.find_by_jira_key(parent_key)
             if existing_parent:
                 parent_record = (existing_parent, False)
             else:
@@ -342,10 +357,10 @@ class SyncService:
         parent_id: int | None,
     ) -> tuple[dict[str, Any], bool]:
         key = str(issue["key"])
-        existing = self.redmine.find_by_subject(key)
+        existing = self.redmine.find_by_jira_key(key)
         if existing:
             return existing, False
-        existing = self.redmine.find_by_subject(key)
+        existing = self.redmine.find_by_jira_key(key)
         if existing:
             return existing, False
         fields = issue.get("fields") or {}
@@ -356,12 +371,41 @@ class SyncService:
             browse_url=browse_url(issue, self.jira_base_url),
         )
         created = self.redmine.create_issue(
-            subject=key,
+            subject=build_redmine_subject(key, fields.get("created")),
             description=description,
             parent_issue_id=parent_id,
             subtask=_is_subtask(issue),
         )
         return created, True
+
+
+def build_redmine_subject(key: str, created: Any = None) -> str:
+    """Redmine subject: ``SUP-1591 – Nov`` from the Jira created timestamp."""
+    return f"{key} – {_month_abbrev(created)}"
+
+
+def _month_abbrev(created: Any) -> str:
+    parsed = _parse_jira_created(created)
+    if parsed is None:
+        parsed = datetime.now(timezone.utc)
+    return MONTH_ABBREV[parsed.month - 1]
+
+
+def _parse_jira_created(created: Any) -> datetime | None:
+    if created is None:
+        return None
+    text = str(created).strip()
+    if not text:
+        return None
+    # Jira uses offsets like -0400; fromisoformat wants -04:00.
+    if len(text) >= 5 and text[-5] in "+-" and text[-3] != ":":
+        text = f"{text[:-2]}:{text[-2:]}"
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
 
 
 def build_description(summary: str, body: str, browse_url: str) -> str:

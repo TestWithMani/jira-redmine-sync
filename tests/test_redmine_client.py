@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from redmine_client import RedmineClient, RedmineError
+from redmine_client import RedmineClient, RedmineError, subject_matches_jira_key
 
 
 class Transport:
@@ -86,6 +86,65 @@ class RedmineClientTests(unittest.TestCase):
             }
         )
         self.assertIsNone(redmine.find_by_subject("SUP-1460"))
+        self.assertIsNone(redmine.find_by_jira_key("SUP-1460"))
+
+    def test_subject_matches_jira_key_formats(self) -> None:
+        self.assertTrue(subject_matches_jira_key("SUP-1591", "SUP-1591"))
+        self.assertTrue(subject_matches_jira_key("SUP-1591 – Nov", "SUP-1591"))
+        self.assertTrue(subject_matches_jira_key("SUP-1591 - Dec", "SUP-1591"))
+        self.assertFalse(subject_matches_jira_key("SUP-15910 – Nov", "SUP-1591"))
+        self.assertFalse(subject_matches_jira_key("Notes about SUP-1591", "SUP-1591"))
+
+    def test_find_by_jira_key_accepts_key_with_month(self) -> None:
+        def search(query, body):
+            return 200, {
+                "results": [{"id": 30, "title": "SUP-1591 – Nov", "type": "issue"}],
+                "total_count": 1,
+            }
+
+        def issue(query, body):
+            return 200, {
+                "issue": {
+                    "id": 30,
+                    "subject": "SUP-1591 – Nov",
+                    "project": {"id": 7, "name": "Support"},
+                }
+            }
+
+        redmine, _transport = client(
+            {
+                ("GET", "/projects/support.json"): project_route,
+                ("GET", "/projects/support/search.json"): search,
+                ("GET", "/issues/30.json"): issue,
+            }
+        )
+        found = redmine.find_by_jira_key("SUP-1591")
+        self.assertEqual(found["id"], 30)
+
+    def test_find_by_jira_key_rejects_near_miss_key(self) -> None:
+        def search(query, body):
+            return 200, {
+                "results": [{"id": 31, "title": "SUP-15910 – Nov", "type": "issue"}],
+                "total_count": 1,
+            }
+
+        def issue(query, body):
+            return 200, {
+                "issue": {
+                    "id": 31,
+                    "subject": "SUP-15910 – Nov",
+                    "project": {"id": 7, "name": "Support"},
+                }
+            }
+
+        redmine, _transport = client(
+            {
+                ("GET", "/projects/support.json"): project_route,
+                ("GET", "/projects/support/search.json"): search,
+                ("GET", "/issues/31.json"): issue,
+            }
+        )
+        self.assertIsNone(redmine.find_by_jira_key("SUP-1591"))
 
     def test_returns_exact_subject_in_project(self) -> None:
         def search(query, body):
@@ -112,6 +171,7 @@ class RedmineClientTests(unittest.TestCase):
         )
         found = redmine.find_by_subject("SUP-1460")
         self.assertEqual(found["id"], 15)
+        self.assertEqual(redmine.find_by_jira_key("SUP-1460")["id"], 15)
 
     def test_create_posts_subject_tracker_and_parent(self) -> None:
         def create(query, body):

@@ -12,8 +12,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from redmine_client import RedmineError
-from sync import Config, SyncError, SyncService, adf_to_text
+from redmine_client import RedmineError, subject_matches_jira_key
+from sync import Config, SyncError, SyncService, adf_to_text, build_redmine_subject
 
 
 class FakeRedmine:
@@ -22,6 +22,13 @@ class FakeRedmine:
         self.created: list[dict] = []
         self._lock = threading.Lock()
         self._next_id = 1
+
+    def find_by_jira_key(self, jira_key: str):
+        with self._lock:
+            for subject, issue in self.subjects.items():
+                if subject_matches_jira_key(subject, jira_key):
+                    return issue
+            return None
 
     def find_by_subject(self, subject: str):
         with self._lock:
@@ -81,6 +88,7 @@ class FakeJira:
                         }
                     ],
                 },
+                "created": "2026-11-01T10:00:00.000-0400",
                 "project": {"key": "SUP"},
                 "issuetype": {"name": "Task", "subtask": False},
             },
@@ -109,7 +117,13 @@ def _env(**overrides: str) -> dict[str, str]:
     return values
 
 
-def created_payload(key="SUP-1460", project="SUP", description="Body text", summary="Add filter"):
+def created_payload(
+    key="SUP-1460",
+    project="SUP",
+    description="Body text",
+    summary="Add filter",
+    created="2026-11-03T12:00:00.000-0400",
+):
     return {
         "webhookEvent": "jira:issue_created",
         "issue": {
@@ -117,6 +131,7 @@ def created_payload(key="SUP-1460", project="SUP", description="Body text", summ
             "fields": {
                 "summary": summary,
                 "description": description,
+                "created": created,
                 "project": {"key": project},
                 "issuetype": {"name": "Task", "subtask": False},
             },
@@ -124,7 +139,12 @@ def created_payload(key="SUP-1460", project="SUP", description="Body text", summ
     }
 
 
-def subtask_payload(key="SUP-1461", parent_key="SUP-1460", parent_summary="Parent summary"):
+def subtask_payload(
+    key="SUP-1461",
+    parent_key="SUP-1460",
+    parent_summary="Parent summary",
+    created="2026-11-03T13:00:00.000-0400",
+):
     return {
         "webhookEvent": "jira:issue_created",
         "issue": {
@@ -132,6 +152,7 @@ def subtask_payload(key="SUP-1461", parent_key="SUP-1460", parent_summary="Paren
             "fields": {
                 "summary": "Child work",
                 "description": "Child body",
+                "created": created,
                 "project": {"key": "SUP"},
                 "issuetype": {"name": "Sub-task", "subtask": True},
                 "parent": {
@@ -144,19 +165,29 @@ def subtask_payload(key="SUP-1461", parent_key="SUP-1460", parent_summary="Paren
 
 
 class SyncTests(unittest.TestCase):
-    def test_creates_issue_named_with_jira_key(self) -> None:
+    def test_creates_issue_named_with_jira_key_and_month(self) -> None:
         redmine = FakeRedmine()
         result = service(redmine).handle(created_payload())
         self.assertEqual(result["action"], "created")
         self.assertEqual(result["jiraKey"], "SUP-1460")
-        self.assertEqual(redmine.created[0]["subject"], "SUP-1460")
+        self.assertEqual(redmine.created[0]["subject"], "SUP-1460 – Nov")
         description = redmine.created[0]["description"]
         self.assertIn("Jira: https://drafttemp.atlassian.net/browse/SUP-1460", description)
         self.assertIn("Summary: Add filter", description)
         self.assertIn("Body text", description)
         self.assertIsNone(redmine.created[0]["parent_issue_id"])
 
-    def test_skips_duplicate_subject(self) -> None:
+    def test_build_redmine_subject_uses_jira_created_month(self) -> None:
+        self.assertEqual(
+            build_redmine_subject("SUP-1591", "2026-11-15T09:00:00.000-0500"),
+            "SUP-1591 – Nov",
+        )
+        self.assertEqual(
+            build_redmine_subject("MC-10", "2026-12-01T00:00:00.000+0000"),
+            "MC-10 – Dec",
+        )
+
+    def test_skips_duplicate_legacy_key_subject(self) -> None:
         redmine = FakeRedmine()
         redmine.subjects["SUP-1460"] = {"id": 5, "subject": "SUP-1460"}
         result = service(redmine).handle(created_payload())
@@ -165,17 +196,26 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(result["redmineId"], 5)
         self.assertEqual(redmine.created, [])
 
+    def test_skips_duplicate_key_with_month_subject(self) -> None:
+        redmine = FakeRedmine()
+        redmine.subjects["SUP-1460 – Nov"] = {"id": 6, "subject": "SUP-1460 – Nov"}
+        result = service(redmine).handle(created_payload())
+        self.assertEqual(result["action"], "skipped")
+        self.assertEqual(result["reason"], "duplicate")
+        self.assertEqual(result["redmineId"], 6)
+        self.assertEqual(redmine.created, [])
+
     def test_second_lookup_skips_create(self) -> None:
         class AppearsOnSecondLookup(FakeRedmine):
             def __init__(self) -> None:
                 super().__init__()
                 self.calls = 0
 
-            def find_by_subject(self, subject: str):
+            def find_by_jira_key(self, jira_key: str):
                 self.calls += 1
                 if self.calls == 1:
                     return None
-                return {"id": 4, "subject": subject}
+                return {"id": 4, "subject": f"{jira_key} – Nov"}
 
         redmine = AppearsOnSecondLookup()
         result = service(redmine).handle(created_payload())
@@ -193,7 +233,7 @@ class SyncTests(unittest.TestCase):
         self.assertFalse(result["parentCreated"])
         self.assertEqual(len(redmine.created), 1)
         child = redmine.created[0]
-        self.assertEqual(child["subject"], "SUP-1461")
+        self.assertEqual(child["subject"], "SUP-1461 – Nov")
         self.assertEqual(child["parent_issue_id"], 9)
         self.assertTrue(child["subtask"])
 
@@ -202,8 +242,11 @@ class SyncTests(unittest.TestCase):
         result = service(redmine).handle(subtask_payload())
         self.assertEqual(result["action"], "created")
         self.assertTrue(result["parentCreated"])
-        self.assertEqual([issue["subject"] for issue in redmine.created], ["SUP-1460", "SUP-1461"])
+        # Parent synthesized without created → current UTC month; child has Nov.
+        self.assertEqual(len(redmine.created), 2)
         parent, child = redmine.created
+        self.assertTrue(subject_matches_jira_key(parent["subject"], "SUP-1460"))
+        self.assertEqual(child["subject"], "SUP-1461 – Nov")
         self.assertIsNone(parent["parent_issue_id"])
         self.assertIn("Summary: Parent summary", parent["description"])
         self.assertIn("https://drafttemp.atlassian.net/browse/SUP-1460", parent["description"])
@@ -215,12 +258,13 @@ class SyncTests(unittest.TestCase):
         jira = FakeJira()
         service(redmine, jira).handle(subtask_payload())
         self.assertEqual(jira.fetched, ["SUP-1460"])
+        self.assertEqual(redmine.created[0]["subject"], "SUP-1460 – Nov")
         self.assertIn("Summary: Fetched parent", redmine.created[0]["description"])
         self.assertIn("From Jira", redmine.created[0]["description"])
 
     def test_does_not_fetch_parent_when_it_already_exists(self) -> None:
         redmine = FakeRedmine()
-        redmine.subjects["SUP-1460"] = {"id": 9, "subject": "SUP-1460"}
+        redmine.subjects["SUP-1460 – Nov"] = {"id": 9, "subject": "SUP-1460 – Nov"}
         jira = FakeJira()
         service(redmine, jira).handle(subtask_payload())
         self.assertEqual(jira.fetched, [])
@@ -247,7 +291,8 @@ class SyncTests(unittest.TestCase):
         redmine = ChildFails()
         with self.assertRaises(RedmineError):
             service(redmine).handle(subtask_payload())
-        self.assertEqual([issue["subject"] for issue in redmine.created], ["SUP-1460"])
+        self.assertEqual(len(redmine.created), 1)
+        self.assertTrue(subject_matches_jira_key(redmine.created[0]["subject"], "SUP-1460"))
 
     def test_ignores_updates_and_other_projects(self) -> None:
         redmine = FakeRedmine()
@@ -306,7 +351,7 @@ class SyncTests(unittest.TestCase):
         first = sync.poll_recent(jira, 2, seen)
         second = sync.poll_recent(jira, 2, seen)
         self.assertEqual([item["action"] for item in first], ["created"])
-        self.assertEqual(redmine.created[0]["subject"], "SUP-2000")
+        self.assertEqual(redmine.created[0]["subject"], "SUP-2000 – Sep")
         self.assertEqual(second, [])
         self.assertEqual(len(redmine.created), 1)
 
@@ -317,7 +362,7 @@ class SyncTests(unittest.TestCase):
         payload["issue_event_type_name"] = "issue_created"
         result = service(redmine).handle(payload)
         self.assertEqual(result["action"], "created")
-        self.assertEqual(redmine.created[0]["subject"], "SUP-1460")
+        self.assertEqual(redmine.created[0]["subject"], "SUP-1460 – Nov")
 
     def test_missing_issue_key_raises(self) -> None:
         payload = created_payload()
@@ -355,6 +400,7 @@ class SyncTests(unittest.TestCase):
                 "key": f"SUP-{number}",
                 "fields": {
                     "summary": "nested",
+                    "created": "2026-11-03T12:00:00.000-0400",
                     "project": {"key": "SUP"},
                     "issuetype": {"name": "Sub-task", "subtask": True},
                     "parent": parent,
@@ -401,14 +447,17 @@ class SyncTests(unittest.TestCase):
         results = service(redmine).poll_recent(jira, 2, seen)
         self.assertEqual(jira.project_keys, ["SUP"])
         self.assertEqual(jira.lookback_days, 2)
-        self.assertEqual([issue["subject"] for issue in redmine.created], ["SUP-1", "SUP-2"])
+        self.assertEqual(
+            [issue["subject"] for issue in redmine.created],
+            ["SUP-1 – Sep", "SUP-2 – Sep"],
+        )
         self.assertEqual(redmine.created[1]["parent_issue_id"], redmine.created[0]["id"])
         self.assertEqual([item["jiraKey"] for item in results], ["SUP-1", "SUP-2"])
 
     def test_poll_remembers_only_issues_synced_before_a_failure(self) -> None:
         class FailSecond(FakeRedmine):
             def create_issue(self, subject, description, parent_issue_id=None, subtask=False):
-                if subject == "SUP-2":
+                if subject_matches_jira_key(subject, "SUP-2"):
                     raise RedmineError("second failed", status=500)
                 return super().create_issue(subject, description, parent_issue_id, subtask)
 
@@ -442,7 +491,7 @@ class SyncTests(unittest.TestCase):
         self.addCleanup(lambda: seen.unlink(missing_ok=True))
         with self.assertRaises(RedmineError):
             service(redmine).poll_recent(TwoIssues(), 2, seen)
-        self.assertEqual([issue["subject"] for issue in redmine.created], ["SUP-1"])
+        self.assertEqual([issue["subject"] for issue in redmine.created], ["SUP-1 – Sep"])
         self.assertEqual(seen.read_text(encoding="utf-8").split(), ["SUP-1"])
 
     def test_mc_dsc_and_dps_issues_are_created(self) -> None:
@@ -459,7 +508,10 @@ class SyncTests(unittest.TestCase):
         ignored = sync.handle(created_payload(key="ZZ-1", project="ZZ"))
         self.assertEqual(ignored["action"], "ignored")
         self.assertEqual(ignored["reason"], "project")
-        self.assertEqual([issue["subject"] for issue in redmine.created], ["MC-10", "DSC-11", "DPS-12"])
+        self.assertEqual(
+            [issue["subject"] for issue in redmine.created],
+            ["MC-10 – Nov", "DSC-11 – Nov", "DPS-12 – Nov"],
+        )
 
     def test_default_project_keys_cover_the_watched_boards(self) -> None:
         env = _env()
@@ -545,7 +597,7 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(summary["failed"], 0)
         self.assertEqual(summary["createdKeys"], ["SUP-2"])
         self.assertEqual(summary["skippedKeys"], ["SUP-1"])
-        self.assertEqual([issue["subject"] for issue in redmine.created], ["SUP-2"])
+        self.assertEqual([issue["subject"] for issue in redmine.created], ["SUP-2 – Sep"])
 
     def test_reconcile_ignores_seen_keys_file_and_uses_redmine(self) -> None:
         """A key recorded as seen must still be created when Redmine has no subject."""
@@ -556,13 +608,13 @@ class SyncTests(unittest.TestCase):
         self.addCleanup(lambda: seen.unlink(missing_ok=True))
         summary = service(redmine).reconcile_missing(jira, 7)
         self.assertEqual(summary["createdKeys"], ["SUP-2000"])
-        self.assertEqual(redmine.created[0]["subject"], "SUP-2000")
+        self.assertEqual(redmine.created[0]["subject"], "SUP-2000 – Sep")
         self.assertEqual(seen.read_text(encoding="utf-8"), "SUP-2000\n")
 
     def test_reconcile_continues_after_a_failure(self) -> None:
         class FailFirst(FakeRedmine):
             def create_issue(self, subject, description, parent_issue_id=None, subtask=False):
-                if subject == "SUP-1":
+                if subject_matches_jira_key(subject, "SUP-1"):
                     raise RedmineError("first failed", status=500)
                 return super().create_issue(subject, description, parent_issue_id, subtask)
 
@@ -627,7 +679,10 @@ class SyncTests(unittest.TestCase):
 
         redmine = FakeRedmine()
         summary = service(redmine).reconcile_missing(ChildFirst(), 7)
-        self.assertEqual([issue["subject"] for issue in redmine.created], ["SUP-1", "SUP-2"])
+        self.assertEqual(
+            [issue["subject"] for issue in redmine.created],
+            ["SUP-1 – Sep", "SUP-2 – Sep"],
+        )
         self.assertEqual(redmine.created[1]["parent_issue_id"], redmine.created[0]["id"])
         self.assertEqual(summary["createdKeys"], ["SUP-1", "SUP-2"])
 

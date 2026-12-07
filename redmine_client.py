@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -20,6 +21,18 @@ class RedmineError(Exception):
     def __init__(self, message: str, status: int | None = None) -> None:
         super().__init__(message)
         self.status = status
+
+
+def subject_matches_jira_key(subject: str, jira_key: str) -> bool:
+    """True when subject is the bare key or ``KEY – Mon`` / ``KEY - Mon``."""
+    key = str(jira_key or "").strip()
+    text = str(subject or "").strip()
+    if not key or not text:
+        return False
+    if text == key:
+        return True
+    pattern = re.compile(rf"^{re.escape(key)} (?:–|-) [A-Za-z]{{3}}$")
+    return bool(pattern.match(text))
 
 
 def urllib_transport(
@@ -58,8 +71,38 @@ class RedmineClient:
         self._project_id: int | None = None
         self._tracker_ids: dict[str, int] = {}
 
+    def find_by_jira_key(self, jira_key: str) -> dict[str, Any] | None:
+        """Return the project issue synced for ``jira_key`` (legacy or KEY – Mon)."""
+        key = str(jira_key or "").strip()
+        if not key:
+            return None
+        project_id = self._load_project_id()
+        offset = 0
+        while offset <= MAX_SEARCH_OFFSET:
+            results, total = self._search(key, offset)
+            for result in results:
+                if result.get("type") not in (None, "issue", "issue-closed"):
+                    continue
+                title = result.get("title") or ""
+                if key not in title:
+                    continue
+                issue = self._get_issue(int(result["id"]))
+                issue_project = (issue.get("project") or {}).get("id")
+                if issue_project == project_id and subject_matches_jira_key(
+                    str(issue.get("subject") or ""), key
+                ):
+                    return issue
+            offset += SEARCH_PAGE_SIZE
+            if offset >= total or not results:
+                break
+        return None
+
     def find_by_subject(self, subject: str) -> dict[str, Any] | None:
-        """Return the issue in this project whose subject equals ``subject``."""
+        """Return the issue in this project whose subject equals ``subject``.
+
+        Prefer ``find_by_jira_key`` for sync duplicate checks so both legacy
+        key-only subjects and ``KEY – Mon`` subjects are recognized.
+        """
         project_id = self._load_project_id()
         offset = 0
         while offset <= MAX_SEARCH_OFFSET:

@@ -1,8 +1,8 @@
 # Jira to Redmine create sync
 
-When a Jira issue is created in a watched project, this service creates a Redmine issue whose subject is the Jira key. `SUP-1460` becomes a Redmine issue named `SUP-1460`. A Jira subtask becomes a Redmine child issue named with the subtask key.
+When a Jira issue is created in a watched project, this service creates a Redmine issue whose subject is the Jira key plus the Jira Created month. `SUP-1591` created in November becomes `SUP-1591 – Nov`. A Jira subtask becomes a Redmine child issue with the same pattern.
 
-Later edits in Jira are ignored. If the Redmine subject already exists, the service does not create another issue.
+Later edits in Jira are ignored. If a Redmine issue already exists for that Jira key (legacy subject `SUP-1591` or new `SUP-1591 – Nov`), the service does not create another issue. Existing key-only subjects are left unchanged.
 
 ## Setup
 
@@ -52,7 +52,7 @@ To find Jira issues from the last `RECONCILE_LOOKBACK_DAYS` (default 7) that are
 python app.py --reconcile
 ```
 
-Reconcile checks Redmine by exact subject (the Jira key). It does not use `.run/seen-keys.txt`. It prints a JSON summary with `scanned`, `created`, `skipped`, and `failed` counts, and exits non-zero if any create failed.
+Reconcile checks Redmine by Jira key (legacy key-only subject or `KEY – Mon`). It does not use `.run/seen-keys.txt`. It prints a JSON summary with `scanned`, `created`, `skipped`, and `failed` counts, and exits non-zero if any create failed.
 
 The same Jira settings also turn on a 60-second poll when `app.py` is started with no arguments. A key is remembered after a successful poll, so the next poll skips it. Tickets older than the lookback window are left alone. Prefer `--reconcile` (or the Jenkins cron) to recover missed webhook creates.
 
@@ -81,7 +81,7 @@ Requests with a missing or wrong secret get `401`. Redmine errors get `500` so a
 
 ## What gets created
 
-Redmine subject: the Jira key only.
+Redmine subject: `{Jira key} – {Mon}` where `Mon` is the English month abbreviation from the Jira **Created** date (for example `SUP-1591 – Nov`). Older synced issues may still have the bare key as the subject; those count as already synced and are not renamed.
 
 Redmine description:
 
@@ -92,9 +92,9 @@ Summary: <Jira summary>
 <plain-text description>
 ```
 
-Subtasks set `parent_issue_id` to the Redmine issue whose subject is the parent key. If that parent is missing, it is created first. When `JIRA_EMAIL` and `JIRA_API_TOKEN` are set, the parent is loaded from Jira. Otherwise the parent is created from the key, summary, and link on the payload.
+Subtasks set `parent_issue_id` to the Redmine issue for the parent Jira key (legacy key-only or `KEY – Mon`). If that parent is missing, it is created first. When `JIRA_EMAIL` and `JIRA_API_TOKEN` are set, the parent is loaded from Jira. Otherwise the parent is created from the key, summary, and link on the payload.
 
-Duplicate checks compare the subject exactly, inside `REDMINE_PROJECT`. A search hit in another issue's description is ignored. Two deliveries of the same create are serialized with an in-process lock and a second lookup immediately before create.
+Duplicate checks match by Jira key inside `REDMINE_PROJECT` (bare key or `KEY – Mon` / `KEY - Mon`). A search hit in another issue's description is ignored. Two deliveries of the same create are serialized with an in-process lock and a second lookup immediately before create.
 
 ## Tests
 
